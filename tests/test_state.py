@@ -1,6 +1,9 @@
+import errno
 import os
 import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from gphotos_dl.state import (
     STATUS_FAILED,
@@ -8,10 +11,74 @@ from gphotos_dl.state import (
     STATUS_SUSPECT,
     Manifest,
     Record,
+    atomic_download,
     build_name,
     dedupe_filename,
     tidy_stem,
 )
+
+
+class DownloadTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dest = Path(tmp.name, "image.jpg")
+
+    def test_publishes_only_after_success(self):
+        with atomic_download(self.dest) as fh:
+            fh.write(b"photo")
+            self.assertFalse(self.dest.exists())
+        self.assertEqual(self.dest.read_bytes(), b"photo")
+        self.assertEqual(list(self.dest.parent.iterdir()), [self.dest])
+
+    def test_interrupted_and_empty_downloads_leave_nothing(self):
+        with self.assertRaises(KeyboardInterrupt):
+            with atomic_download(self.dest) as fh:
+                fh.write(b"partial")
+                raise KeyboardInterrupt
+        with self.assertRaisesRegex(OSError, "empty"):
+            with atomic_download(self.dest):
+                pass
+        self.assertEqual(list(self.dest.parent.iterdir()), [])
+
+    def test_destination_created_during_transfer_survives(self):
+        with self.assertRaises(FileExistsError):
+            with atomic_download(self.dest) as fh:
+                fh.write(b"new")
+                self.dest.write_bytes(b"existing")
+        self.assertEqual(self.dest.read_bytes(), b"existing")
+        self.assertEqual(list(self.dest.parent.iterdir()), [self.dest])
+
+    @unittest.skipIf(os.name == "nt", "Windows uses rename")
+    def test_no_hard_link_support(self):
+        unsupported = OSError(errno.ENOTSUP, "no hard links")
+        with patch("gphotos_dl.state.os.link", side_effect=unsupported):
+            with patch("gphotos_dl.state.shutil.copyfileobj", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    with atomic_download(self.dest) as fh:
+                        fh.write(b"photo")
+                self.assertEqual(list(self.dest.parent.iterdir()), [])
+            with atomic_download(self.dest) as fh:
+                fh.write(b"photo")
+            with self.assertRaises(FileExistsError):
+                with atomic_download(self.dest) as fh:
+                    fh.write(b"new")
+        self.assertEqual(self.dest.read_bytes(), b"photo")
+
+    @unittest.skipIf(os.name == "nt", "Windows uses rename")
+    def test_failed_copy_leaves_replacement_alone(self):
+        def replace_then_fail(source, output):
+            self.dest.unlink()
+            self.dest.write_bytes(b"replacement")
+            raise OSError("copy interrupted")
+
+        unsupported = OSError(errno.ENOTSUP, "no hard links")
+        with patch("gphotos_dl.state.os.link", side_effect=unsupported), \
+                patch("gphotos_dl.state.shutil.copyfileobj", side_effect=replace_then_fail):
+            with self.assertRaisesRegex(OSError, "copy interrupted"):
+                with atomic_download(self.dest) as fh:
+                    fh.write(b"photo")
+        self.assertEqual(self.dest.read_bytes(), b"replacement")
 
 
 class TidyStemTests(unittest.TestCase):
@@ -72,8 +139,13 @@ class BuildNameTests(unittest.TestCase):
             with self.subTest(suggested=suggested):
                 self.assertEqual(build_name(suggested, photo_id="X"), "photo.jpg")
 
-    def test_prefix_with_path_separator_is_rejected(self):
-        for prefix in ("../", "/tmp/", "..\\"):
+    def test_windows_drive_and_stream_names(self):
+        for suggested in ("D:photo.jpg", "photo.jpg:stream"):
+            with self.subTest(suggested=suggested):
+                self.assertNotIn(":", build_name(suggested, photo_id="X"))
+
+    def test_unsafe_prefix_is_rejected(self):
+        for prefix in ("../", "/tmp/", "..\\", "D:"):
             with self.subTest(prefix=prefix):
                 with self.assertRaises(ValueError):
                     build_name("photo.jpg", photo_id="X", prefix=prefix)
@@ -92,6 +164,9 @@ class DedupeTests(unittest.TestCase):
 
     def test_case_insensitive(self):
         self.assertEqual(dedupe_filename("A.JPG", {"a.jpg"}), "A (1).JPG")
+
+    def test_unicode_normalization(self):
+        self.assertEqual(dedupe_filename("Café.jpg", {"CAFE\u0301.JPG"}), "Café (1).jpg")
 
 
 class ManifestTests(unittest.TestCase):
@@ -132,6 +207,8 @@ class ManifestTests(unittest.TestCase):
             m.append(Record(photo_id="X", status=STATUS_OK, filename="x.jpg"))
         m2 = Manifest(self.path)
         self.assertEqual(m2.status_of("X"), STATUS_OK)
+        self.assertEqual(m2.filename_of("X"), "x.jpg")
+        self.assertIsNone(m2.filename_of("absent"))
         self.assertTrue(m2.should_skip("X"))
 
     def test_reserve_filename_avoids_collision(self):
@@ -140,6 +217,37 @@ class ManifestTests(unittest.TestCase):
         second = m.reserve_filename("photo.jpg")
         self.assertEqual(first, "photo.jpg")
         self.assertEqual(second, "photo (1).jpg")
+        self.assertEqual(m.reserve_filename("Photo (2).jpg"), "Photo (2).jpg")
+        self.assertEqual(m.reserve_filename("PHOTO.JPG"), "PHOTO (3).JPG")
+
+    def test_manifest_and_directories_block_names_without_consuming_numbers(self):
+        Path(self.tmp.name, "album.jpg").mkdir()
+        m = Manifest(self.path, scan_dir=self.tmp.name)
+        self.assertEqual(m.reserve("first.jpg", photo_id="1", sequential=True), "0001.jpg")
+        self.assertEqual(m.reserve_filename("MANIFEST.JSONL"), "MANIFEST (1).JSONL")
+        self.assertEqual(m.reserve_filename("album.jpg"), "album (1).jpg")
+
+    def test_dangling_symlink_blocks_name_and_cannot_satisfy_resume(self):
+        link = Path(self.tmp.name, "link.jpg")
+        target = Path(self.tmp.name, "other.jpg")
+        link.symlink_to(target)
+        with Manifest(self.path, scan_dir=self.tmp.name) as m:
+            self.assertEqual(m.reserve("first.jpg", photo_id="1", sequential=True), "0001.jpg")
+            self.assertEqual(m.reserve_filename("link.jpg"), "link (1).jpg")
+            m.append(Record(photo_id="other", status=STATUS_OK, filename="link.jpg", bytes=4))
+            target.write_bytes(b"abcd")
+            self.assertFalse(m.should_skip("other"))
+
+    def test_manifest_symlink_cannot_redirect_append(self):
+        target = Path(self.tmp.name, "other")
+        target.write_bytes(b"existing")
+        with Manifest(self.path) as m:
+            Path(self.path).symlink_to(target)
+            with self.assertRaises(OSError):
+                m.append(Record(photo_id="new", status=STATUS_OK))
+        with self.assertRaises(OSError):
+            Manifest(self.path)
+        self.assertEqual(target.read_bytes(), b"existing")
 
     def test_reserve_sequential_increments(self):
         m = Manifest(self.path)
@@ -201,6 +309,21 @@ class ManifestTests(unittest.TestCase):
         with Manifest(self.path) as m:
             m.append(Record(photo_id="new", status=STATUS_OK))
         self.assertEqual(Manifest(self.path).status_of("new"), STATUS_OK)
+
+    def test_bad_rows_and_torn_utf8_do_not_hide_good_records(self):
+        Path(self.path).write_bytes(
+            b'{"photo_id":"first","status":"ok"}\n'
+            b'null\n[]\n{"photo_id":[],"status":"ok"}\n'
+            b'{"photo_id":"first","status":[]}\n'
+            b'{"photo_id":"bad","status":"ok","filename":[]}\n'
+            b'{"photo_id":"broken","filename":"\xf0\x9f'
+        )
+        with Manifest(self.path) as m:
+            m.append(Record(photo_id="last", status=STATUS_OK, filename="café.jpg"))
+        m = Manifest(self.path)
+        self.assertEqual(m.counts(), {STATUS_OK: 2})
+        self.assertEqual(m.status_of("first"), STATUS_OK)
+        self.assertEqual(m.filename_of("last"), "café.jpg")
 
     def test_resume_redownloads_missing_or_truncated_file(self):
         with Manifest(self.path) as m:

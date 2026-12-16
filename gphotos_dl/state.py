@@ -16,16 +16,65 @@ Dependency-free (stdlib only) so it unit-tests without a browser.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
+import shutil
+import stat
+import tempfile
+import unicodedata
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from typing import BinaryIO
 
 STATUS_OK = "ok"
 STATUS_SUSPECT = "suspect"
 STATUS_FAILED = "failed"
 STATUS_SKIPPED = "skipped"
+
+
+@contextmanager
+def atomic_download(dest: str | os.PathLike[str]) -> Iterator[BinaryIO]:
+    """Publish a complete, nonempty download without replacing an existing file."""
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(dest) or ".", prefix=".gphotos-") as tmp:
+        staged = os.path.join(tmp, "media")
+        with open(staged, "xb") as fh:
+            yield fh
+            fh.flush()
+            if not os.fstat(fh.fileno()).st_size:
+                raise OSError("empty download")
+            os.fsync(fh.fileno())
+        # On POSIX rename silently replaces an existing file. Linking the staged
+        # file instead makes the existence check and publication one operation.
+        if os.name == "nt":
+            os.rename(staged, dest)
+            return
+        try:
+            os.link(staged, dest)
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
+                raise
+            _copy_exclusive(staged, dest)
+
+
+def _copy_exclusive(staged: str, dest: str | os.PathLike[str]) -> None:
+    """Support volumes without hard links, e.g. exFAT. A hard kill during the
+    copy can leave a partial file, but no successful manifest entry for it.
+    """
+    with open(staged, "rb") as source, open(dest, "xb") as output:
+        try:
+            shutil.copyfileobj(source, output)
+            output.flush()
+            os.fsync(output.fileno())
+        except BaseException:
+            # The user may have replaced the partial file during the copy.
+            with suppress(FileNotFoundError):
+                if os.path.samestat(os.fstat(output.fileno()), os.lstat(dest)):
+                    os.unlink(dest)
+            raise
 
 
 @dataclass
@@ -57,6 +106,17 @@ _ILLEGAL = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _COPY_SUFFIX = re.compile(r"\s*\(\d+\)\s*$")
 # Runs of separators to collapse.
 _SEPS = re.compile(r"[\s._-]*[\s_-][\s._-]*")
+# Colons can introduce a drive-relative path or an alternate stream on Windows.
+_PATH_CHARS = re.compile(r"[/\\:\x00]")
+
+
+def validate_prefix(prefix: str) -> None:
+    if _PATH_CHARS.search(prefix):
+        raise ValueError("filename prefix cannot contain path separators, colons or NUL")
+
+
+def _is_filename(name: object) -> bool:
+    return isinstance(name, str) and name not in ("", ".", "..") and not _PATH_CHARS.search(name)
 
 
 def tidy_stem(stem: str) -> str:
@@ -89,9 +149,9 @@ def build_name(
     filenames are reduced to a basename before applying naming options.
     The extension is preserved and lower-cased.
     """
-    if "/" in prefix or "\\" in prefix:
-        raise ValueError("filename prefix cannot contain path separators")
+    validate_prefix(prefix)
     base = (suggested or f"{photo_id}{default_ext}").replace("\\", "/").rsplit("/", 1)[-1]
+    base = _PATH_CHARS.sub("", base)
     if base in ("", ".", ".."):
         base = "image" + default_ext
     stem, ext = os.path.splitext(base)
@@ -105,22 +165,43 @@ def build_name(
     return f"{prefix}{stem}{ext}"
 
 
+def _name_key(name: str) -> str:
+    return unicodedata.normalize("NFC", name.casefold())
+
+
 def dedupe_filename(name: str, used: set[str]) -> str:
     """Return a filename not present in ``used``, appending `` (n)`` if needed.
 
     ``photo.jpg`` -> ``photo.jpg`` (free) or ``photo (1).jpg`` (taken) etc.
     Comparison is case-insensitive to be safe on macOS's default filesystem.
     """
-    lowered = {u.lower() for u in used}
-    if name.lower() not in lowered:
+    return _unique_name(name, {_name_key(u) for u in used}, {})
+
+
+def _unique_name(name: str, taken: set[str], next_suffix: dict[str, int]) -> str:
+    key = _name_key(name)
+    if key not in taken:
         return name
     root, ext = os.path.splitext(name)
-    counter = 1
+    counter = next_suffix.get(key, 1)
     while True:
         candidate = f"{root} ({counter}){ext}"
-        if candidate.lower() not in lowered:
+        if _name_key(candidate) not in taken:
+            next_suffix[key] = counter + 1
             return candidate
         counter += 1
+
+
+def _open_manifest(path: str, flags: int) -> int:
+    """Keep manifest reads and appends away from symlinks and special files."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"Expected a regular manifest file at {path}")
+    return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o666)
 
 
 class Manifest:
@@ -133,6 +214,11 @@ class Manifest:
         # Insertion order preserves first-seen (album) order for targets().
         self._records: dict[str, dict] = {}
         self.used_filenames: set[str] = set()
+        # Only media names count towards sequential numbering. Other entries
+        # still block a name, including the manifest before the first append.
+        self._manifest_key = _name_key(os.path.basename(self.path))
+        self._taken = {self._manifest_key}
+        self._next_suffix: dict[str, int] = {}
         self._fh = None
         # Seed reserved names from files already on disk so a resumed run never
         # overwrites a file that exists but isn't (yet) in the manifest, e.g. a
@@ -142,39 +228,61 @@ class Manifest:
         self._load()
 
     def _scan_dir(self, scan_dir: str) -> None:
-        manifest_name = os.path.basename(self.path)
         try:
-            for name in os.listdir(scan_dir):
-                if name == manifest_name:
-                    continue
-                if os.path.isfile(os.path.join(scan_dir, name)):
-                    self.used_filenames.add(name)
-        except OSError:
+            with os.scandir(scan_dir) as entries:
+                for entry in entries:
+                    if entry.is_file(follow_symlinks=False):
+                        self._remember_filename(entry.name)
+                    else:
+                        self._taken.add(_name_key(entry.name))
+        except FileNotFoundError:
             pass
 
+    def _remember_filename(self, name: str) -> None:
+        key = _name_key(name)
+        if key not in self._taken:
+            self._taken.add(key)
+            self.used_filenames.add(name)
+
     def _load(self) -> None:
-        if not os.path.exists(self.path):
+        try:
+            fh = open(self.path, "rb", opener=_open_manifest)
+        except FileNotFoundError:
             return
-        with open(self.path, "r", encoding="utf-8") as fh:
+        with fh:
             for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
                 try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue  # tolerate a torn final line from a hard kill
+                    rec = json.loads(line.decode("utf-8"))
+                except (ValueError, RecursionError):
+                    continue  # A hard kill can split a UTF-8 character or JSON token.
+                if not isinstance(rec, dict):
+                    continue
                 pid = rec.get("photo_id")
-                if not pid:
+                if not isinstance(pid, str) or not pid or not isinstance(rec.get("status"), str):
+                    continue
+                fn = rec.get("filename")
+                if fn is not None and not _is_filename(fn):
                     continue
                 self._records[pid] = rec
-                fn = rec.get("filename")
                 if fn:
-                    self.used_filenames.add(fn)
+                    self._remember_filename(fn)
 
     def status_of(self, photo_id: str) -> str | None:
         rec = self._records.get(photo_id)
         return rec.get("status") if rec else None
+
+    def filename_of(self, photo_id: str) -> str | None:
+        rec = self._records.get(photo_id)
+        return rec.get("filename") if rec else None
+
+    def check_writable(self) -> None:
+        """Check the download directory and any manifest before saving to Google."""
+        with tempfile.TemporaryFile(dir=os.path.dirname(self.path) or ".") as probe:
+            probe.write(b"\n")
+            probe.flush()
+        if os.path.lexists(self.path):
+            with open(self.path, "r+b", opener=_open_manifest):
+                pass
 
     def targets(self, *, retry_suspect: bool = False) -> list[dict]:
         """Items to (re)download in targeted mode: failed/skipped always,
@@ -186,7 +294,7 @@ class Manifest:
             wanted.add(STATUS_SUSPECT)
         out: list[dict] = []
         for pid, rec in self._records.items():
-            if rec.get("status") in wanted and rec.get("url"):
+            if rec.get("status") in wanted and isinstance(rec.get("url"), str) and rec["url"]:
                 out.append(
                     {
                         "photo_id": pid,
@@ -210,12 +318,15 @@ class Manifest:
         if status in (STATUS_OK, STATUS_SUSPECT) and self.scan_dir:
             rec = self._records[photo_id]
             filename = rec.get("filename")
-            if not filename:
+            if not _is_filename(filename) or _name_key(filename) == self._manifest_key:
                 return False
             try:
-                size = os.path.getsize(os.path.join(self.scan_dir, filename))
-            except OSError:
+                info = os.lstat(os.path.join(self.scan_dir, filename))
+            except (OSError, ValueError):
                 return False
+            if not stat.S_ISREG(info.st_mode):
+                return False
+            size = info.st_size
             if size == 0 or (rec.get("bytes") is not None and size != rec["bytes"]):
                 return False
         if status == STATUS_OK:
@@ -228,8 +339,10 @@ class Manifest:
 
     def reserve_filename(self, desired: str) -> str:
         """Pick a collision-free filename and reserve it immediately."""
-        name = dedupe_filename(desired, self.used_filenames)
-        self.used_filenames.add(name)
+        if not _is_filename(desired):
+            raise ValueError("expected a filename without a path")
+        name = _unique_name(desired, self._taken, self._next_suffix)
+        self._remember_filename(name)
         return name
 
     def reserve(
@@ -263,15 +376,12 @@ class Manifest:
         if self._fh is None:
             os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
             # Keep a torn final line separate from the next complete record.
-            needs_newline = False
-            if os.path.exists(self.path) and os.path.getsize(self.path):
-                with open(self.path, "rb") as existing:
-                    existing.seek(-1, os.SEEK_END)
-                    needs_newline = existing.read(1) != b"\n"
-            self._fh = open(self.path, "a", encoding="utf-8")
-            if needs_newline:
-                self._fh.write("\n")
-        self._fh.write(record.to_json() + "\n")
+            self._fh = open(self.path, "a+b", opener=_open_manifest)
+            if self._fh.seek(0, os.SEEK_END):
+                self._fh.seek(-1, os.SEEK_END)
+                if self._fh.read(1) != b"\n":
+                    self._fh.write(b"\n")
+        self._fh.write((record.to_json() + "\n").encode("utf-8"))
         self._fh.flush()
         os.fsync(self._fh.fileno())
         self._records[record.photo_id] = {
@@ -282,7 +392,7 @@ class Manifest:
             "bytes": record.bytes,
         }
         if record.filename:
-            self.used_filenames.add(record.filename)
+            self._remember_filename(record.filename)
 
     def counts(self) -> dict[str, int]:
         out: dict[str, int] = {}
