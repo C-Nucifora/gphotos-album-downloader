@@ -27,10 +27,26 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
           python -m pip check
-      - name: Check the installed API client and console script
-        run: |
-          python -I -c "from gpwc import Client, payloads; import gphotos_dl.gpwc_api"
-          gphotos-dl --version
-          gphotos-dl --help | grep -F -- --raw-only
       - name: Run unit tests
         run: python -m unittest discover -s tests -t . -v
+
+  package:
+    name: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Build and install the wheel
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip wheel --no-deps . --wheel-dir dist
+          python -m pip install dist/*.whl
+          python -m pip check
+      - name: Check the installed CLI outside the source tree
+        working-directory: ${{ runner.temp }}
+        run: |
+          gphotos-dl --version
+          gphotos-dl --help | grep -F -- --raw-only
+          python -I -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p test_album_download.py -v
