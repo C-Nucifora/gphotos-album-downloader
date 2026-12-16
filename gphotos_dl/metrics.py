@@ -82,5 +82,5 @@ class TypeMetrics:
         if self.skipped:
             lines.append(f"skipped (already done): {self.skipped}")
         if self.filtered:
-            lines.append(f"filtered out (--skip-videos/--skip-photos): {self.filtered}")
+            lines.append(f"filtered out by media selection: {self.filtered}")
         return lines

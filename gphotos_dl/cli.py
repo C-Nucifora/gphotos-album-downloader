@@ -1,27 +1,26 @@
-"""Command-line entry point: wire the pieces together into the download loop.
-
-Two modes:
-  * walk (default) - open the album lightbox and step through every item,
-    downloading new ones and cheaply skipping already-done ones, until the end.
-  * --targeted - jump straight to the URLs of items already recorded
-    failed/suspect in the manifest (fast retry), skipping the whole walk.
-
-Both record to a resumable JSONL manifest and are safe to Ctrl-C and resume.
-"""
+"""CLI for cookie-based downloads and the deprecated Playwright fallback."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import random
 import sys
 import time
 
-from . import __version__, browser, downloader, lightbox, saver
+from . import __version__, api_download, browser, downloader, lightbox, saver
 from .metrics import TypeMetrics
 from .navigation import NavigationTracker, StopReason
-from .state import STATUS_FAILED, STATUS_OK, STATUS_SUSPECT, Manifest, Record
+from .state import (
+    STATUS_FAILED,
+    STATUS_OK,
+    STATUS_SUSPECT,
+    Manifest,
+    Record,
+    validate_prefix,
+)
 from .urls import is_lightbox_url, photo_id_from_url
 
 
@@ -29,46 +28,29 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="gphotos-dl",
         description=(
-            "Mass-download original-quality photos and videos from a large "
-            "shared Google Photos album by driving the web UI with Playwright. "
-            "Does NOT add anything to your own library."
+            "Download photos, RAW files and videos from a shared Google Photos album. "
+            "Use --cookies with a Netscape cookies.txt file. Selected photos can be "
+            "saved to your Google Photos library and use storage."
         ),
+        allow_abbrev=False,
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument("album_url", help="URL of the shared Google Photos album")
     p.add_argument("--out", default="./downloads", help="directory to save files into")
+    p.add_argument("--cookies", metavar="PATH", help="use the web API with a private Netscape cookies.txt file")
+    p.add_argument("--api-probe", action="store_true", help="check album access and count items without saving")
+    p.add_argument("--raw-only", action="store_true", help="select RAW photos by name and check their file headers")
+    p.add_argument("--api", action="store_true", help="select the API explicitly (implied by --cookies)")
+    p.add_argument("--account-index", type=int, help="override the account in /u/N/ (otherwise account 0)")
     p.add_argument(
-        "--profile",
-        default="./.gphotos-profile",
-        help="Chromium user-data dir that persists your Google login",
-    )
-    p.add_argument(
-        "--dwell",
-        type=float,
-        default=2.5,
-        help="seconds to wait before each download so Google serves the "
-        "original instead of a resized preview (raise if you get 'suspect' files)",
-    )
-    p.add_argument("--min-delay", type=float, default=0.8, help="min seconds between items")
-    p.add_argument("--max-delay", type=float, default=2.0, help="max seconds between items")
-    p.add_argument(
-        "--download-timeout",
-        type=float,
-        default=30.0,
-        help="seconds to wait for a download to START after Shift+D (a real one "
-        "starts in 1-2s); the file transfer itself then runs as long as needed",
-    )
-    p.add_argument(
-        "--nav-timeout",
-        type=float,
-        default=8.0,
-        help="seconds to wait for the lightbox to advance to the next photo",
+        "--request-timeout", type=float, default=60, metavar="SEC",
+        help="API socket timeout in seconds of inactivity (0 disables timeouts)",
     )
     p.add_argument("--max-retries", type=int, default=3, help="download attempts per item")
     p.add_argument(
         "--prefix",
         default="",
-        help="string prepended verbatim to every filename, e.g. 'uqr-'",
+        help="string prepended verbatim to every filename, e.g. 'trip-'",
     )
     p.add_argument(
         "--cleanup",
@@ -79,12 +61,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--sequential",
         action="store_true",
         help="rename downloads to zero-padded numbers in order (0001.jpg, ...)",
-    )
-    p.add_argument(
-        "--targeted",
-        action="store_true",
-        help="retry only items already recorded failed/suspect by jumping "
-        "directly to their saved URLs (fast; won't discover items never reached)",
     )
     p.add_argument(
         "--suspect-max-edge",
@@ -98,19 +74,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="re-download items previously flagged 'suspect'",
     )
     p.add_argument(
-        "--retry-failed",
-        action="store_true",
-        help="re-attempt items previously recorded 'failed'/'skipped' (walk mode)",
-    )
-    p.add_argument(
-        "--debug",
-        action="store_true",
-        help="on each failure, write the live DOM (item label, controls) to <out>/debug",
-    )
-    p.add_argument(
         "--skip-videos",
         action="store_true",
-        help="don't download videos (they already come full-res from the share)",
+        help="skip videos",
     )
     p.add_argument(
         "--skip-photos",
@@ -118,29 +84,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="don't download photos (e.g. to grab only videos)",
     )
     p.add_argument(
-        "--probe-save",
-        action="store_true",
-        help="diagnostic: click 'Save' on the first/open photo and report how "
-        "Google exposes the saved library copy's id, then exit",
-    )
-    p.add_argument(
-        "--save-to-library",
-        action="store_true",
-        help="get true originals (e.g. RAW) for shared PHOTOS by Saving each to "
-        "your library and downloading that copy. Videos download directly.",
-    )
-    p.add_argument(
-        "--empty-trash",
-        action="store_true",
-        help="Option A storage management (save mode): after downloading, move "
-        "each saved copy to Trash and EMPTY YOUR ENTIRE GOOGLE PHOTOS TRASH every "
-        "--batch-size photos. GLOBAL and IRREVERSIBLE — wipes everything in Trash.",
-    )
-    p.add_argument(
         "--batch-size",
         type=int,
         default=25,
-        help="with --empty-trash, empty Trash after this many saved photos",
+        help="number of photos to save per API batch or legacy cleanup batch",
     )
     p.add_argument(
         "--limit",
@@ -148,52 +95,94 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="stop after N items this run (0 = no limit); handy for a test run",
     )
-    p.add_argument(
+    legacy = p.add_argument_group(
+        "Legacy browser options",
+        "Browser downloads are deprecated and may no longer work. Use --cookies for the supported CLI workflow.",
+    )
+    legacy.add_argument(
+        "--profile",
+        default="./.gphotos-profile",
+        help="Chromium user-data dir that persists your Google login",
+    )
+    legacy.add_argument(
+        "--dwell",
+        type=float,
+        default=2.5,
+        help="seconds to wait before each download so Google serves the "
+        "original instead of a resized preview (raise if you get 'suspect' files)",
+    )
+    legacy.add_argument("--min-delay", type=float, default=0.8, help="min seconds between items")
+    legacy.add_argument("--max-delay", type=float, default=2.0, help="max seconds between items")
+    legacy.add_argument(
+        "--download-timeout",
+        type=float,
+        default=30.0,
+        help="seconds to wait for a download to START after Shift+D (a real one "
+        "starts in 1-2s); the file transfer itself then runs as long as needed",
+    )
+    legacy.add_argument(
+        "--nav-timeout",
+        type=float,
+        default=8.0,
+        help="seconds to wait for the lightbox to advance to the next photo",
+    )
+    legacy.add_argument(
+        "--targeted",
+        action="store_true",
+        help="retry only items already recorded failed/suspect by jumping "
+        "directly to their saved URLs (fast; won't discover items never reached)",
+    )
+    legacy.add_argument(
+        "--retry-failed",
+        action="store_true",
+        help="re-attempt items previously recorded 'failed'/'skipped' (walk mode)",
+    )
+    legacy.add_argument(
+        "--debug",
+        action="store_true",
+        help="on each failure, write the live DOM (item label, controls) to <out>/debug",
+    )
+    legacy.add_argument(
+        "--probe-save",
+        action="store_true",
+        help="diagnostic: click 'Save' on the first/open photo and report how "
+        "Google exposes the saved library copy's id, then exit",
+    )
+    legacy.add_argument(
+        "--save-to-library",
+        action="store_true",
+        help="save shared photos to "
+        "your library and download that copy. Videos download directly.",
+    )
+    legacy.add_argument(
+        "--empty-trash",
+        action="store_true",
+        help="legacy save mode only. Move "
+        "each saved copy to Trash and EMPTY YOUR ENTIRE GOOGLE PHOTOS TRASH every "
+        "--batch-size photos. This permanently deletes unrelated items too.",
+    )
+    legacy.add_argument(
         "--start-open",
         action="store_true",
         help="a photo is already open in the lightbox; skip auto-opening the first",
     )
-    p.add_argument(
+    legacy.add_argument(
         "--login",
         action="store_true",
         help="one-time sign-in: open Google Photos and wait while you log in, "
         "saving the session to the profile, then exit. Required before --save-to-library.",
     )
-    p.add_argument(
+    legacy.add_argument(
         "--assume-logged-in",
         action="store_true",
         help="skip the login wait (use when the profile is already authenticated)",
     )
-    p.add_argument(
+    legacy.add_argument(
         "--headless",
         action="store_true",
         help="run without a visible window (NOT recommended; downloads are flakier)",
     )
-    # --- Experimental API backend (gpwc), no browser ---
-    p.add_argument(
-        "--api",
-        action="store_true",
-        help="EXPERIMENTAL: use the internal web API backend (gpwc) instead of "
-        "the browser. Needs --cookies. Far more robust (no UI automation).",
-    )
-    p.add_argument(
-        "--api-probe",
-        action="store_true",
-        help="API backend: enumerate the shared album via the API and print a "
-        "summary (counts, types, sample), then exit. Validates auth + mapping.",
-    )
-    p.add_argument(
-        "--cookies",
-        help="path to cookies.txt exported from a logged-in Google session "
-        "(required for --api / --api-probe)",
-    )
-    p.add_argument(
-        "--account-index",
-        type=int,
-        default=0,
-        help="Google account index N from photos.google.com/u/N/ (API backend)",
-    )
-    p.add_argument(
+    legacy.add_argument(
         "--export-cookies",
         metavar="PATH",
         help="launch your saved Playwright profile (--profile) and write its "
@@ -232,197 +221,6 @@ def run_export_cookies(args) -> int:
     print(f"Wrote {count} cookies to {out}", file=sys.stderr)
     print(f'Now run:  gphotos-dl "<share-url>" --api-probe --cookies {out}', file=sys.stderr)
     return 0
-
-
-def run_api(args) -> int:
-    """API backend (gpwc). Currently implements --api-probe (enumerate + report);
-    the full save/download/trash flow builds on a validated enumeration."""
-    from . import gpwc_api
-
-    if not args.cookies:
-        print("Error: --cookies <cookies.txt> is required for the API backend.", file=sys.stderr)
-        return 2
-    cookies_path = os.path.expanduser(args.cookies)
-    if not os.path.exists(cookies_path):
-        print(
-            f"Error: cookies file not found: {cookies_path}\n"
-            'Create one from your saved login with:\n'
-            '  gphotos-dl "<share-url>" --export-cookies ~/Downloads/cookies.txt\n'
-            "(or export it with the 'Get cookies.txt LOCALLY' browser extension).",
-            file=sys.stderr,
-        )
-        return 2
-    album_key, auth_key = gpwc_api.parse_share_url(args.album_url)
-    if not album_key:
-        print("Error: could not find a /share/<token> album key in the URL.", file=sys.stderr)
-        return 2
-    try:
-        client = gpwc_api.build_client(cookies_path, args.account_index)
-    except Exception as exc:
-        print(f"\nError building API client: {exc}", file=sys.stderr)
-        return 1
-
-    print(f"Album key: {album_key}", file=sys.stderr)
-    print(f"Auth key: {'present' if auth_key else 'MISSING'}", file=sys.stderr)
-    try:
-        items = gpwc_api.enumerate_album(client, album_key, auth_key, limit=args.limit or 0)
-    except Exception as exc:
-        print(f"\nError enumerating album via API: {exc}", file=sys.stderr)
-        return 1
-
-    photos = sum(1 for i in items if gpwc_api.item_kind(i) == "photo")
-    videos = len(items) - photos
-    owned = sum(1 for i in items if getattr(i, "is_owned", None) is True)
-    unknown = sum(1 for i in items if getattr(i, "is_owned", None) is None)
-    print(
-        f"\nEnumerated {len(items)} items: {photos} photos, {videos} videos, "
-        f"{owned} known owned, {unknown} ownership unknown",
-        file=sys.stderr,
-    )
-    for i in items[:5]:
-        print(
-            f"  {str(getattr(i, 'media_key', '?'))[:24]}…  {gpwc_api.item_kind(i)}  "
-            f"{getattr(i, 'res_width', '?')}x{getattr(i, 'res_height', '?')}  "
-            f"owned={getattr(i, 'is_owned', '?')}  dedup={str(getattr(i, 'dedup_key', '?'))[:16]}",
-            file=sys.stderr,
-        )
-    if args.api_probe:
-        print("\n(--api-probe: enumeration only.)", file=sys.stderr)
-        return 0
-    return _run_api_download(args, client, album_key, auth_key, items)
-
-
-def _process_api_batch(client, batch, album_key, auth_key, out_dir, manifest, metrics, bar, args):
-    """Save a batch of shared items, resolve the owned copies, download the
-    originals, record them, and (optionally) move the saved copies to Trash."""
-    from . import gpwc_api
-
-    shared = [it for it in batch if not getattr(it, "is_owned", False)]
-    shared_keys = [it.media_key for it in shared]
-    dedups = [it.dedup_key for it in shared]
-    save_error = None
-    try:
-        if shared:
-            gpwc_api.save_shared_to_library(client, album_key, shared_keys, auth_key)
-    except Exception as exc:
-        save_error = f"save failed: {exc}"
-
-    # Saved copies can take a moment to index into the library; wait + retry.
-    owned = {it.dedup_key: it.media_key for it in batch if getattr(it, "is_owned", False)}
-    resolve_error = None
-    if shared and not save_error:
-        for _ in range(5):
-            time.sleep(2)
-            try:
-                owned.update(gpwc_api.resolve_owned_by_dedup(client, dedups))
-            except Exception as exc:
-                resolve_error = f"could not resolve saved library copy: {exc}"
-                continue
-            if all(owned.get(dk) for dk in dedups):
-                break
-    trashed = []
-    for it in batch:
-        kind = gpwc_api.item_kind(it)
-        dk = it.dedup_key
-        owned_key = owned.get(dk)
-        if not owned_key:
-            manifest.append(Record(photo_id=dk, status=STATUS_FAILED, media_type=kind,
-                                   note=save_error or resolve_error or "could not resolve saved library copy"))
-            metrics.record_failure(kind)
-            bar.update(1)
-            bar.set_postfix(**metrics.postfix())
-            continue
-        try:
-            t0 = time.monotonic()
-            for attempt in range(1, max(1, args.max_retries) + 1):
-                try:
-                    content, suggested = gpwc_api.fetch_original(client, owned_key)
-                    if not content:
-                        raise RuntimeError("download returned an empty file")
-                    break
-                except Exception:
-                    if attempt >= max(1, args.max_retries):
-                        raise
-                    time.sleep(min(2 ** (attempt - 1), 20))
-            default_ext = ".mp4" if kind == "video" else ".jpg"
-            filename = manifest.reserve(
-                suggested or f"{dk}{default_ext}", photo_id=dk, prefix=args.prefix,
-                cleanup=args.cleanup, sequential=args.sequential,
-                default_ext=default_ext,
-            )
-            with open(os.path.join(out_dir, filename), "wb") as fh:
-                fh.write(content)
-            manifest.append(Record(photo_id=dk, status=STATUS_OK, filename=filename,
-                                   media_type=kind, bytes=len(content),
-                                   attempts=attempt,
-                                   seconds=round(time.monotonic() - t0, 2)))
-            metrics.record_success(kind, seconds=round(time.monotonic() - t0, 2))
-            if getattr(it, "is_owned", None) is False:
-                trashed.append(dk)
-        except Exception as exc:
-            manifest.append(Record(photo_id=dk, status=STATUS_FAILED, media_type=kind,
-                                   note=f"download failed: {exc}"))
-            metrics.record_failure(kind)
-        bar.update(1)
-        bar.set_postfix(**metrics.postfix())
-
-    if args.empty_trash and trashed:
-        try:
-            gpwc_api.move_to_trash(client, trashed)
-        except Exception as exc:
-            bar.write(f"  move-to-trash failed: {exc}")
-    if args.empty_trash and any(getattr(it, "is_owned", None) is None for it in batch):
-        bar.write("  cleanup skipped for items with unknown ownership; saved copies remain in your library")
-
-
-def _run_api_download(args, client, album_key, auth_key, items) -> int:
-    """Full API pipeline: per batch, save→resolve→download→(trash). Resumable
-    via the JSONL manifest (keyed by dedup_key)."""
-    from . import gpwc_api
-
-    out_dir = os.path.abspath(args.out)
-    os.makedirs(out_dir, exist_ok=True)
-    manifest = Manifest(os.path.join(out_dir, "manifest.jsonl"), scan_dir=out_dir)
-    metrics = TypeMetrics()
-    tqdm = _load_tqdm()
-    bar = tqdm(total=len(items), unit="item", desc="API download")
-    batch_size = max(1, args.batch_size)
-    batch = []
-    try:
-        for item in items:
-            dk = getattr(item, "dedup_key", None)
-            kind = gpwc_api.item_kind(item)
-            if not dk:
-                metrics.record_failure(kind)
-                bar.update(1)
-                continue
-            if manifest.should_skip(dk, retry_suspect=args.retry_suspect, retry_failed=True):
-                metrics.record_skip()
-                bar.update(1)
-                bar.set_postfix(**metrics.postfix())
-                continue
-            if _type_skipped(kind, args):
-                metrics.record_filtered()
-                bar.update(1)
-                bar.set_postfix(**metrics.postfix())
-                continue
-            batch.append(item)
-            if len(batch) >= batch_size:
-                _process_api_batch(client, batch, album_key, auth_key, out_dir, manifest, metrics, bar, args)
-                batch = []
-        if batch:
-            _process_api_batch(client, batch, album_key, auth_key, out_dir, manifest, metrics, bar, args)
-    finally:
-        bar.close()
-        manifest.close()
-
-    print("\n--- Summary (API) ---", file=sys.stderr)
-    for line in metrics.summary_lines():
-        print(f"  {line}", file=sys.stderr)
-    print(f"Files saved to: {out_dir}", file=sys.stderr)
-    if metrics.total_failed:
-        print(f"{metrics.total_failed} failed — re-run to retry (resumes via manifest).", file=sys.stderr)
-    return 1 if metrics.total_failed else 0
 
 
 def _load_tqdm():
@@ -962,22 +760,51 @@ def run(args) -> int:
             context.close()
 
 
+def _validate_api_args(args):
+    if not args.cookies:
+        raise ValueError("Provide --cookies PATH to a signed-in Netscape cookies.txt file.")
+    if args.empty_trash:
+        raise ValueError("--empty-trash is unavailable in API mode. Saved copies stay in your library.")
+    if args.save_to_library or args.probe_save or args.targeted or args.login or args.export_cookies:
+        raise ValueError("Do not combine --cookies or API options with a legacy browser action.")
+    if args.skip_photos and (args.skip_videos or args.raw_only):
+        raise ValueError("--skip-photos conflicts with --skip-videos and --raw-only.")
+    if args.limit < 0 or (args.account_index is not None and args.account_index < 0):
+        raise ValueError("--limit and --account-index must be nonnegative.")
+    if args.batch_size < 1 or args.max_retries < 1:
+        raise ValueError("--batch-size and --max-retries must be positive.")
+    if not math.isfinite(args.request_timeout) or args.request_timeout < 0:
+        raise ValueError("--request-timeout must be a finite, nonnegative number.")
+    validate_prefix(args.prefix)
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
-    if args.export_cookies:
+    if args.cookies is not None or args.api or args.api_probe or args.raw_only:
         try:
-            return run_export_cookies(args)
-        except KeyboardInterrupt:
-            print("\nInterrupted.", file=sys.stderr)
-            return 130
-    if args.api or args.api_probe:
+            _validate_api_args(args)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
         try:
-            return run_api(args)
+            return api_download.run_api(args, _load_tqdm())
         except KeyboardInterrupt:
-            print("\nInterrupted.", file=sys.stderr)
+            print("Interrupted. Run the same command to resume.", file=sys.stderr)
             return 130
+
+    if not args.login and not args.export_cookies:
+        print("Browser downloads are deprecated and may no longer work. "
+              "Use --cookies PATH for the supported CLI workflow.", file=sys.stderr)
     try:
+        if args.export_cookies:
+            return run_export_cookies(args)
         return run(args)
+    except ModuleNotFoundError as exc:
+        if exc.name != "playwright":
+            raise
+        print("Use --cookies PATH for API downloads. Legacy browser commands require "
+              "python -m pip install '.[browser]' and playwright install chromium.", file=sys.stderr)
+        return 2
     except KeyboardInterrupt:
         print("\nInterrupted. Progress is saved.", file=sys.stderr)
         print(_resume_hint(args), file=sys.stderr)
