@@ -1,7 +1,7 @@
 # Design: gphotos-album-downloader
 
 **Date:** 2026-06-23
-**Status:** Implemented (v0.1.0)
+**Archived browser design for v0.1.0.** See the [current CLI instructions](../../../README.md) before downloading. The CLI can add photos to your personal library.
 
 ## Problem
 
