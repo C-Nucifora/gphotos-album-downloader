@@ -4,18 +4,28 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gphotos-album-downloader"
-version = "0.1.0"
-description = "Mass-download original-quality photos from a large shared Google Photos album via the web UI"
+dynamic = ["version"]
+description = "Resumable CLI for downloading photos, RAW files and videos from shared Google Photos albums"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "playwright>=1.49",
-    "tqdm>=4.66",
-    "Pillow>=10.0",
+    "gpwc @ git+https://github.com/xob0t/google_photos_web_client.git@3ad4336b7c28b0562a473291b3eb0226ec82cd76",
+    "requests>=2.34.2",
+    "tqdm>=4.70.2",
+    "Pillow>=12.3",
 ]
+
+[project.urls]
+Repository = "https://github.com/C-Nucifora/gphotos-album-downloader"
+
+[project.optional-dependencies]
+browser = ["playwright>=1.49"]
 
 [project.scripts]
 gphotos-dl = "gphotos_dl.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "gphotos_dl.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["gphotos_dl*"]

@@ -1,6 +1,9 @@
-# Browser profile (contains your Google session — never commit)
+# Browser profiles and exported Google sessions
 .gphotos-profile/
 *-profile/
+*cookies*.txt
+*cookies*.json
+.gphotos-cookies-*
 
 # Downloaded photos and the manifest
 downloads/
